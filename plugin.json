@@ -1,0 +1,10 @@
+{
+  "name": "NeriPlayer Decky",
+  "author": "NeriPlayer-Xposed",
+  "api_version": 1,
+  "flags": [],
+  "publish": {
+    "tags": ["music", "audio"],
+    "description": "Play a NeriPlayer relay server's shared playlist from the Quick Access Menu."
+  }
+}
