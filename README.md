@@ -1,5 +1,5 @@
 此项目与[音理音理！](https://github.com/cwuom/NeriPlayer) 并不是同一人开发！
-这是一个Decky插件可以让你在steamos上一百听音乐一边玩游戏~
+这是一个Decky插件可以让你在steamos上一边听音乐一边玩游戏~
 
 
 **<u>如何让插件链接服务端听音乐？</u>**
