@@ -1,5 +1,5 @@
 import { callable, getExternalResourceURL } from "@decky/api";
-import { ArtColors, defaultArtColors, isTheme, normalizeHex, Theme, themes } from "./themes";
+import { ArtColors, defaultArtColors, isTheme, normalizeHex, Theme, themeColor, themes } from "./themes";
 
 export interface Track {
   id: string;
@@ -34,7 +34,18 @@ interface ConnectionStatus {
   lanServers: string[];
 }
 
+export interface DesktopSupport {
+  available: boolean;
+  enabled: boolean;
+  busy: boolean;
+  error: string;
+  progress?: { label: string; received: number; total: number } | null;
+}
+
 const status = callable<[], ConnectionStatus>("status");
+const desktopSupportStatus = callable<[], DesktopSupport>("desktop_support_status");
+const changeDesktopSupport = callable<[enabled: boolean], DesktopSupport>("set_desktop_support");
+const saveDesktopAppearance = callable<[accent: string, record: string, platform: string], void>("save_desktop_appearance");
 const getPlaylist = callable<[], Playlist | null>("get_playlist");
 const restoreTrack = callable<[server: string, track: Track], Playlist | null>("restore_track");
 const saveConnection = callable<[server: string, key: string | null], Playlist | null>("set_connection");
@@ -130,6 +141,7 @@ interface State extends ConnectionStatus {
   preloadNext: boolean;
   steamSoundtrack: boolean;
   steamSoundtrackIssue: string;
+  desktopSupport: DesktopSupport;
   combinedPlatforms: SearchPlatform[];
   theme: Theme;
   customAccent: string;
@@ -146,12 +158,17 @@ function message(error: unknown): string {
 /** Its lifetime follows the plugin, even if the Quick Access Menu unmounts its content. */
 export class Player {
   private audio = new Audio();
+  private context?: AudioContext;
+  private analyser?: AnalyserNode;
+  private analysisAvailable = location.origin === "https://steamloopback.host" && typeof AudioContext !== "undefined";
   private listeners = new Set<() => void>();
   private selection = 0;
   private history: number[] = [];
   private failed = new Set<number>();
   private started = false;
   private disposed = false;
+  private desktopPoll?: ReturnType<typeof setTimeout>;
+  private desktopAppearance = Promise.resolve();
   private controllerMedia = false;
   private preloaded: PreloadedTrack | null = null;
   private warming = false;
@@ -164,33 +181,77 @@ export class Player {
     busy: true, error: "", playlist: null, searchQueue: null, artwork: {}, index: -1, currentTrack: null,
     loadingTrack: false, buffering: false, playing: false, volume: 75, position: 0,
     duration: 0, preview: false, shuffle: false, repeat: false, repeatOne: false, steamSoundtrackIssue: "",
+    desktopSupport: { available: false, enabled: false, busy: false, error: "" },
     ...loadPreferences(),
   };
 
   constructor() {
-    this.audio.preload = "auto";
-    this.audio.volume = 0.75;
-    this.audio.addEventListener("timeupdate", () => this.timing());
-    this.audio.addEventListener("durationchange", () => this.timing());
-    this.audio.addEventListener("playing", () => {
+    this.configureAudio();
+  }
+
+  private configureAudio() {
+    const audio = this.audio;
+    audio.preload = "auto";
+    audio.volume = this.state.volume / 100;
+    if (this.analysisAvailable) audio.crossOrigin = "anonymous";
+    audio.addEventListener("timeupdate", () => { if (audio === this.audio) this.timing(); });
+    audio.addEventListener("durationchange", () => { if (audio === this.audio) this.timing(); });
+    audio.addEventListener("playing", () => {
+      if (audio !== this.audio) return;
       this.rememberCurrentTrack();
       this.update({ playing: true, buffering: false });
       this.warmNext();
     });
-    this.audio.addEventListener("pause", () => this.update({ playing: false, buffering: false }));
-    this.audio.addEventListener("waiting", () => {
-      if (!this.audio.paused) this.update({ buffering: true });
+    audio.addEventListener("pause", () => {
+      if (audio === this.audio) this.update({ playing: false, buffering: false });
     });
-    this.audio.addEventListener("ended", () => {
+    audio.addEventListener("waiting", () => {
+      if (audio === this.audio && !audio.paused) this.update({ buffering: true });
+    });
+    audio.addEventListener("ended", () => {
+      if (audio !== this.audio) return;
       this.update({ playing: false, buffering: false });
       if (this.state.repeatOne) {
         this.seek(0);
         void this.toggle();
       } else void this.move(1, true);
     });
-    this.audio.addEventListener("error", () => {
-      if (this.audio.getAttribute("src")) this.trackError("音频加载失败。可重试该曲目，或播放下一首。");
+    audio.addEventListener("error", () => {
+      if (audio !== this.audio || !audio.getAttribute("src")) return;
+      if (this.analysisAvailable && this.state.loadingTrack) return; // startAudio handles this retry.
+      this.trackError("音频加载失败。可重试该曲目，或播放下一首。");
     });
+  }
+
+  enableAudioAnalysis() {
+    if (!this.analysisAvailable || this.disposed) return;
+    try {
+      const context = this.context ??= new AudioContext();
+      void context.resume().then(() => {
+        if (context !== this.context || this.analyser) return;
+        const analyser = context.createAnalyser();
+        analyser.fftSize = 1024;
+        analyser.smoothingTimeConstant = 0.45;
+        analyser.connect(context.destination);
+        context.createMediaElementSource(this.audio).connect(analyser);
+        this.analyser = analyser;
+      }).catch(() => {});
+    } catch {
+      // Audio keeps using the normal element output if analysis cannot be started.
+    }
+  }
+
+  readSpectrum(bins: Uint8Array<ArrayBuffer>) {
+    if (!this.analyser || this.context?.state !== "running") return 0;
+    this.analyser.getByteFrequencyData(bins);
+    return this.context.sampleRate / this.analyser.fftSize;
+  }
+
+  private closeAudioAnalysis() {
+    this.analyser?.disconnect();
+    if (this.context) void this.context.close().catch(() => {});
+    this.analyser = undefined;
+    this.context = undefined;
   }
 
   snapshot = () => this.state;
@@ -220,6 +281,8 @@ export class Player {
   async initialize() {
     if (this.started) return;
     this.started = true;
+    this.syncDesktopAppearance();
+    void this.checkDesktopSupport(desktopSupportStatus());
     try {
       const config = await status();
       this.update(config);
@@ -426,10 +489,26 @@ export class Player {
   }
 
   private async startAudio(playback: Extract<Playback, { url: string }>, track: Track) {
-    this.audio.src = getExternalResourceURL(playback.url);
+    const url = getExternalResourceURL(playback.url);
+    const request = this.selection;
+    this.audio.src = url;
     this.update({ preview: playback.preview, ...(playback.preview ? { duration: 30 } : {}) });
     this.installMediaSession(track);
-    await this.audio.play();
+    try {
+      await this.audio.play();
+    } catch (error) {
+      if (request !== this.selection || this.disposed || !this.analysisAvailable
+          || !(error instanceof DOMException) || error.name !== "NotSupportedError") throw error;
+      // Some older Decky proxies do not serve media with CORS headers. Retry ordinary streaming.
+      this.analysisAvailable = false;
+      this.audio.removeAttribute("src");
+      this.audio.load();
+      this.closeAudioAnalysis();
+      this.audio = new Audio();
+      this.configureAudio();
+      this.audio.src = url;
+      await this.audio.play();
+    }
   }
 
   private trackError(error: string) {
@@ -439,6 +518,7 @@ export class Player {
   }
 
   async toggle() {
+    if (this.context) this.enableAudioAnalysis();
     if (this.state.loadingTrack) return;
     if (this.audio.getAttribute("src") && !this.audio.paused) {
       this.audio.pause();
@@ -562,6 +642,7 @@ export class Player {
     if (!isTheme(theme) || this.state.theme === theme) return;
     this.update({ theme });
     this.savePreferences();
+    this.syncDesktopAppearance();
   }
 
   setCustomAccent(input: string) {
@@ -569,11 +650,22 @@ export class Player {
     if (!color || this.state.customAccent === color) return;
     this.update({ customAccent: color });
     this.savePreferences();
+    this.syncDesktopAppearance();
   }
 
   setArtColors(change: Partial<ArtColors>) {
     this.update({ artColors: { ...this.state.artColors, ...change } });
     this.savePreferences();
+    this.syncDesktopAppearance();
+  }
+
+  private syncDesktopAppearance() {
+    const accent = themeColor(this.state);
+    const { recordMode, recordColor, platformMode, platformColor } = this.state.artColors;
+    const platform = platformMode === "default" ? "" : platformMode === "theme" ? accent : platformColor;
+    this.desktopAppearance = this.desktopAppearance
+      .then(() => saveDesktopAppearance(accent, recordMode === "custom" ? recordColor : accent, platform))
+      .catch(() => { /* Desktop appearance sync is independent of playback. */ });
   }
 
   setPreloadNext(enabled: boolean) {
@@ -590,6 +682,26 @@ export class Player {
 
   setSteamSoundtrackIssue(issue: string) {
     if (this.state.steamSoundtrackIssue !== issue) this.update({ steamSoundtrackIssue: issue });
+  }
+
+  setDesktopSupport(enabled: boolean) {
+    const support = this.state.desktopSupport;
+    if (!support.available || support.busy) return;
+    this.update({ desktopSupport: { ...support, busy: true, error: "", progress: null } });
+    void this.checkDesktopSupport(changeDesktopSupport(enabled));
+  }
+
+  private async checkDesktopSupport(request: Promise<DesktopSupport>) {
+    try {
+      const desktopSupport = await request;
+      if (this.disposed) return;
+      this.update({ desktopSupport });
+      if (desktopSupport.busy) {
+        this.desktopPoll = setTimeout(() => { void this.checkDesktopSupport(desktopSupportStatus()); }, 600);
+      }
+    } catch (error) {
+      this.update({ desktopSupport: { ...this.state.desktopSupport, busy: false, error: message(error) } });
+    }
   }
 
   setCombinedPlatform(platform: SearchPlatform, enabled: boolean) {
@@ -611,12 +723,20 @@ export class Player {
   shuffle() {
     this.history = [];
     this.preloaded = null;
-    this.update({ shuffle: !this.state.shuffle });
+    const shuffle = !this.state.shuffle;
+    this.update({ shuffle, ...(shuffle ? { repeatOne: false } : {}) });
     this.warmNext();
   }
 
   repeat() {
-    this.setRepeatMode(this.state.repeat || this.state.repeatOne ? 0 : 1);
+    this.preloaded = null;
+    this.update({
+      repeatOne: !this.state.repeat && !this.state.repeatOne,
+      repeat: this.state.repeatOne,
+      shuffle: false,
+    });
+    this.history = [];
+    this.warmNext();
   }
 
   setRepeatMode(mode: number) {
@@ -655,6 +775,8 @@ export class Player {
   dispose() {
     this.stop();
     this.disposed = true;
+    this.closeAudioAnalysis();
+    clearTimeout(this.desktopPoll);
     this.listeners.clear();
   }
 }

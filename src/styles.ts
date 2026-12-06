@@ -42,6 +42,14 @@ export const styles = `
 .np-decky .np-theme-apply { display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: 6px; }
 .np-decky .np-theme-swatch { width: 14px; height: 14px; border-radius: 50%; border: 1px solid var(--np-muted); }
 .np-decky .np-draft { color: var(--np-muted); font-size: 11px; line-height: 1.4; }
+.np-decky .np-desktop-setup {
+  display: grid; gap: 5px; min-width: 0; font-size: 12px; overflow-wrap: anywhere;
+  color: var(--np-accent-text); font-variant-numeric: tabular-nums;
+}
+.np-decky .np-install-track { height: 5px; border-radius: 5px; background: var(--np-edge); overflow: hidden; }
+.np-decky .np-install-track > div { height: 100%; background: var(--np-accent-text); border-radius: inherit; transition: width .35s; }
+.np-decky .np-install-track:not([aria-valuenow]) > div { width: 32%; animation: np-install-wait 1.4s ease-in-out infinite alternate; }
+@keyframes np-install-wait { from { transform: translateX(0); } to { transform: translateX(212%); } }
 .np-decky .np-connect {
   min-width: 0 !important; width: 100%; max-width: 100%; margin: 0;
   background: var(--np-accent-surface); border-radius: 8px; color: var(--np-text); padding: 8px;
@@ -106,6 +114,14 @@ export const styles = `
 .np-decky .np-platform-icon, .np-source-modal .np-platform-icon {
   width: 1.35em; height: 1.35em; flex: none; color: var(--np-platform-override, var(--np-platform-brand));
 }
+.np-platform-choice { display: inline-flex; align-items: center; gap: .55em; }
+.np-platform-choice .np-platform-icon {
+  width: 1.35em; height: 1.35em; flex: none; color: var(--np-platform-override, var(--np-platform-brand));
+}
+.np-decky .np-repeat-one {
+  position: absolute; right: .35em; bottom: .15em; font-size: 10px; font-weight: 700;
+}
+.np-decky .np-media-face { position: relative; }
 .np-source-modal .np-source-title { margin: 0 0 10px; overflow-wrap: anywhere; }
 .np-source-modal .np-source-list { display: grid; gap: 6px; max-height: 52vh; overflow-y: auto; padding: 3px; }
 .np-source-modal .np-source-choice { display: flex; align-items: center; justify-content: flex-start; gap: 9px; }
@@ -325,10 +341,18 @@ export const styles = `
   position: absolute; inset: -12%; width: 124%; height: 124%; max-width: none; max-height: none;
   object-fit: cover; filter: blur(clamp(28px, 5vw, 75px)) saturate(1.25);
   opacity: 0; transition: opacity 600ms ease;
+  transform: translate3d(var(--np-wave-x, 0%), var(--np-wave-y, 0%), 0) scale(var(--np-wave-scale, 1));
 }
 .np-decky .np-album-backdrop img[data-visible="true"] { opacity: .8; }
+.np-decky .np-album-backdrop::before {
+  content: ""; position: absolute; inset: -16%; z-index: 1;
+  opacity: var(--np-wave-glow, .34);
+  transform: translate3d(var(--np-wave-x, 0%), var(--np-wave-y, 0%), 0) scale(var(--np-wave-scale, 1));
+  background: radial-gradient(ellipse at 28% 44%, var(--np-record-color), transparent 52%),
+    radial-gradient(ellipse at 71% 22%, color-mix(in srgb, var(--np-accent) 55%, #274774), transparent 45%);
+}
 .np-decky .np-album-backdrop::after {
-  content: ""; position: absolute; inset: 0;
+  content: ""; position: absolute; inset: 0; z-index: 2;
   background: radial-gradient(ellipse at 24% 44%, color-mix(in srgb, var(--np-record-color) 24%, transparent), transparent 51%),
     linear-gradient(105deg, #0c132159, #0b121ec7 78%), linear-gradient(0deg, #0b121dec, transparent 64%);
 }
@@ -417,6 +441,14 @@ export const styles = `
     repeat(3, minmax(0, var(--np-media-size)));
 }
 .np-decky .np-immersive-controls .np-seek { margin-top: 0; }
+.np-decky :is(.np-browser-scroll, .np-lyric-list) { touch-action: pan-y; }
+.np-decky .np-range-pointer { touch-action: none; }
+.np-decky :is(.np-media-button, .np-key, .np-tab, .np-track, .np-connect) { touch-action: manipulation; }
+@media (any-pointer: coarse) {
+  .np-decky :is(.np-range-pointer, .np-range-native) { height: 36px; }
+  .np-decky :is(.np-tab, .np-key, .np-search-submit) { min-height: 40px; }
+  .np-decky .np-track { min-height: 44px; }
+}
 .np-decky .np-immersive :is(.np-immersive-cover, .np-immersive-lyrics, .np-immersive-controls) {
   animation: np-immersive-slide var(--np-immersive-duration) cubic-bezier(.2,.7,.25,1) both;
 }

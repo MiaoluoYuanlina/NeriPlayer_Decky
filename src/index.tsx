@@ -7,7 +7,7 @@ import {
   FaRandom, FaRedo, FaSearch, FaStepBackward, FaStepForward, FaStop, FaSyncAlt, FaVolumeDown,
 } from "react-icons/fa";
 import { artworkKey, getLyrics, Lyric, Player, Playlist, platforms, platformQualities, qualityLabels, searchPlatforms, Track,
-  type ConnectionMode } from "./player";
+  type ConnectionMode, type DesktopSupport } from "./player";
 import { immersiveTransitionMs, stackedPlayer, styles } from "./styles";
 import { isDarkAccent, normalizeHex, themeColor, themes } from "./themes";
 import { PlatformIcon } from "./platformIcons";
@@ -53,6 +53,26 @@ function PluginLogo({ player }: { player: Player }) {
   return <Logo color={color} />;
 }
 
+function DesktopSetup({ support }: { support: DesktopSupport }) {
+  if (support.error) return <p className="np-error" role="status">{support.error}</p>;
+  if (!support.busy) return support.enabled
+    ? <div className="np-draft" role="status">桌面组件已就绪，切换到桌面模式后可从系统托盘打开。</div> : null;
+  const { label, received, total } = support.progress ?? {
+    label: support.enabled ? "正在关闭桌面支持" : "正在准备桌面组件", received: 0, total: 0,
+  };
+  const percent = total > 0 ? Math.min(100, Math.floor(received * 100 / total)) : undefined;
+  const size = (bytes: number) => bytes < 1048576 ? `${Math.ceil(bytes / 1024)} KiB` : `${(bytes / 1048576).toFixed(1)} MiB`;
+  return <div className="np-desktop-setup">
+    <div role="status">{label}</div>
+    <div className="np-install-track" role="progressbar" aria-label={label} aria-valuenow={percent}>
+      <div style={percent === undefined ? undefined : { width: `${percent}%` }} />
+    </div>
+    {total > 0 ? <div className="np-draft">当前文件 {size(received)} / {size(total)} · {percent}%</div>
+      : received > 0 ? <div className="np-draft">已下载 {size(received)}</div> : null}
+    {!support.enabled && <div className="np-draft">请保持联网，安装完成后再切换到桌面模式。</div>}
+  </div>;
+}
+
 function ColorField({ label, color, save }: { label: string; color: string; save: (color: string) => void }) {
   const [hex, setHex] = useState(color);
   const validHex = normalizeHex(hex);
@@ -92,14 +112,56 @@ function Art({ playing, cover }: { playing: boolean; cover?: string }) {
   </span>;
 }
 
-function AlbumBackdrop({ cover }: { cover?: string }) {
+function AlbumBackdrop({ cover, player, animate }: { cover?: string; player: Player; animate: boolean }) {
+  const backdrop = useRef<HTMLDivElement>(null);
+  const motion = useRef({ phase: 0, energy: 0, beat: 0, average: 0 });
   const [layers, setLayers] = useState<{ active?: string; previous?: string }>({});
   const show = (url?: string) => setLayers(current => current.active === url ? current : {
     active: url, previous: current.active,
   });
   useEffect(() => { if (!cover) show(); }, [cover]);
+  useEffect(() => {
+    const surface = backdrop.current;
+    if (!surface || !animate || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const bins = new Uint8Array(512);
+    let frame = 0;
+    let last = 0;
+    function band(binHz: number, from: number, to: number) {
+      const start = Math.max(1, Math.floor(from / binHz));
+      const end = Math.min(bins.length, Math.max(start + 1, Math.ceil(to / binHz)));
+      let energy = 0;
+      for (let i = start; i < end; i++) energy += (bins[i] / 255) ** 2;
+      return Math.sqrt(energy / Math.max(1, end - start));
+    }
+    function update(now: number) {
+      frame = requestAnimationFrame(update);
+      if (now - last < 30) return;
+      const dt = last ? Math.min(0.1, (now - last) / 1000) : 0.033;
+      last = now;
+      const binHz = player.readSpectrum(bins);
+      if (!binHz || !surface) return;
+      const bass = band(binHz, 45, 240);
+      const mids = band(binHz, 240, 1600);
+      const treble = band(binHz, 1600, 6000);
+      const level = bass * 0.60 + mids * 0.52 + treble * 0.32;
+      const drive = Math.min(1, bass * 0.26 + mids * 0.62 + treble * 1.28);
+      const state = motion.current;
+      const hit = Math.max(0, Math.min(1, (level - state.average - 0.027) * 4.7));
+      state.average += (level - state.average) * (1 - Math.exp(-dt * 8));
+      state.beat = Math.max(hit, state.beat * Math.exp(-dt * 8.5));
+      state.energy += (drive - state.energy) * (1 - Math.exp(-dt * 12));
+      state.phase += dt * state.energy * 2.8;
+      const travel = state.energy * 8.5 + state.beat * 3.7;
+      surface.style.setProperty("--np-wave-x", `${Math.sin(state.phase) * travel}%`);
+      surface.style.setProperty("--np-wave-y", `${Math.cos(state.phase * 1.3) * travel}%`);
+      surface.style.setProperty("--np-wave-scale", String(1 + state.energy * 0.12 + state.beat * 0.22));
+      surface.style.setProperty("--np-wave-glow", String(0.34 + state.energy * 0.22 + state.beat * 0.40));
+    }
+    frame = requestAnimationFrame(update);
+    return () => cancelAnimationFrame(frame);
+  }, [player, animate]);
 
-  return <div className="np-album-backdrop" aria-hidden="true">
+  return <div ref={backdrop} className="np-album-backdrop" aria-hidden="true">
     {[...new Set([layers.previous, layers.active, cover])].map(url => url &&
       <img key={url} src={url} alt="" data-visible={layers.active === url}
         onLoad={url === cover ? () => show(url) : undefined}
@@ -410,6 +472,7 @@ function Screen({ player, openFullscreen, fullscreen = false, entry }: {
 
   const closeImmersive = () => setImmersive(value => value === "open" ? "closing" : value);
   const openImmersive = () => {
+    player.enableAudioAnalysis();
     lastImmersiveControl.current = null;
     setControlsVisible(true);
     setImmersive("open");
@@ -718,8 +781,10 @@ function Screen({ player, openFullscreen, fullscreen = false, entry }: {
           {playing ? <FaPause /> : <FaPlay />}
         </MediaButton>
         <MediaButton title="下一首" disabled={!anyPlayable} onClick={() => { void player.move(1); }}><FaStepForward /></MediaButton>
-        <MediaButton title={state.repeatOne ? "单曲循环" : "歌单循环"} active={state.repeat || state.repeatOne}
-          disabled={!anyPlayable} onClick={() => player.repeat()}><FaRedo /></MediaButton>
+        <MediaButton title={state.repeatOne ? "单曲循环" : state.repeat ? "歌单循环" : "顺序播放"}
+          active={state.repeat || state.repeatOne} disabled={!anyPlayable} onClick={() => player.repeat()}>
+          <FaRedo />{state.repeatOne && <small className="np-repeat-one">1</small>}
+        </MediaButton>
         {wide && <MediaButton title="停止播放" disabled={index < 0} onClick={() => player.stop()}><FaStop /></MediaButton>}
       </Focusable>
       <Focusable className="np-bottom" flow-children="horizontal">
@@ -801,6 +866,13 @@ function Screen({ player, openFullscreen, fullscreen = false, entry }: {
           save={color => player.setArtColors({ platformColor: color })} />}
         <h2>播放设置</h2>
         <div className="np-setting-row">
+          <ToggleField label="桌面支持（实验性）"
+            description="在 KDE 系统托盘自动启动播放器，首次启用需联网下载组件"
+            checked={state.desktopSupport.enabled} disabled={!state.desktopSupport.available || state.desktopSupport.busy}
+            onChange={enabled => player.setDesktopSupport(enabled)} bottomSeparator="none" />
+        </div>
+        <DesktopSetup support={state.desktopSupport} />
+        <div className="np-setting-row">
           <ToggleField label="Steam 原生音轨支持" description="在游戏库音轨分类中显示「音理音理!」，通过 Steam 音乐面板控制播放（实验功能）"
             checked={state.steamSoundtrack} onChange={enabled => player.setSteamSoundtrack(enabled)} bottomSeparator="none" />
         </div>
@@ -857,7 +929,12 @@ function Screen({ player, openFullscreen, fullscreen = false, entry }: {
           <div className="np-browser-scroll" ref={browserScroll}>
           {showSearch && <Focusable className="np-search-fields" flow-children="vertical">
             <DropdownItem label="搜索平台" layout="below" bottomSeparator="none"
-              rgOptions={[{ data: "all", label: "综合" }, ...searchPlatforms.map(data => ({ data, label: platforms[data] }))]}
+              rgOptions={[{ data: "all", label: "综合" }, ...searchPlatforms.map(data => ({ data,
+                label: <span className="np-platform-choice"
+                  style={{ "--np-platform-override": iconColor } as React.CSSProperties}>
+                  <PlatformIcon platform={data} label={platforms[data]} /><span>{platforms[data]}</span>
+                </span>,
+              }))]}
               selectedOption={source} onChange={item => setSource(item.data)} />
             <TextField label="关键词" value={query} placeholder="歌名或歌手" disabled={searching}
               onChange={event => setQuery(event.currentTarget.value.slice(0, 100))}
@@ -899,7 +976,7 @@ function Screen({ player, openFullscreen, fullscreen = false, entry }: {
       onGamepadDirection={immersive === "open" ? wakeControls : undefined}
       role="dialog" aria-modal="true" aria-label="沉浸播放" onCancelActionDescription="返回播放器"
       onCancelButton={event => { consumeGamepad(event); closeImmersive(); }}>
-      <AlbumBackdrop cover={cover} />
+      <AlbumBackdrop cover={cover} player={player} animate={immersive === "open" && playing && !state.buffering} />
       <div className="np-immersive-body">
         <div className="np-immersive-cover">
           <div className="np-immersive-art">
@@ -933,6 +1010,7 @@ export default definePlugin(() => {
   if (player.snapshot().steamSoundtrack) void player.initialize();
   let nextEntry: FullscreenEntry | undefined;
   const openFullscreen = (entry?: FullscreenEntry) => {
+    if (entry?.view === "immersive") player.enableAudioAnalysis();
     nextEntry = entry;
     Navigation.Navigate(ROUTE);
     Navigation.CloseSideMenus();

@@ -11,9 +11,11 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import time
 from functools import lru_cache
@@ -23,8 +25,6 @@ from threading import Thread
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
-
-import decky
 
 
 IDS = {
@@ -77,11 +77,6 @@ class NoRedirects(HTTPRedirectHandler):
         return None
 
 
-def settings_path(draft=False):
-    name = "connection-draft.json" if draft else "connection.json"
-    return Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / name
-
-
 def connection(address, key):
     address = address.strip().rstrip("/")
     if not re.match(r"^https?://", address, re.I):
@@ -107,8 +102,8 @@ def connection(address, key):
     return urlunsplit((u.scheme, u.netloc, path, "", "")), key
 
 
-def save_settings(config, draft=False):
-    save_json(settings_path(draft), {"server": config[0], "key": config[1]})
+def save_settings(path, config):
+    save_json(path, {"server": config[0], "key": config[1]})
 
 
 def save_json(path, data):
@@ -122,9 +117,9 @@ def save_json(path, data):
         Path(temporary).unlink(missing_ok=True)
 
 
-def read_settings(draft=False):
+def read_settings(path):
     try:
-        saved = json.loads(settings_path(draft).read_text(encoding="utf-8"))
+        saved = json.loads(path.read_text(encoding="utf-8"))
         server, key = saved["server"], saved["key"]
         if isinstance(server, str) and isinstance(key, str):
             return server, key
@@ -137,14 +132,10 @@ LAN_PORT = 20509
 LAN_PROTOCOL = "NERI-LAN/1"
 
 
-def lan_settings_path():
-    return settings_path().with_name("lan-connection.json")
-
-
-def read_lan_settings():
+def read_lan_settings(path):
     defaults = {"active": False, "key": "", "last": ""}
     try:
-        data = json.loads(lan_settings_path().read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict) and isinstance(data.get("key"), str) and isinstance(data.get("last"), str):
             return {"active": data.get("active") is True, "key": data["key"], "last": data["last"]}
     except (OSError, ValueError):
@@ -843,7 +834,7 @@ def split_artist_credit(text, separator):
     return tuple(name.strip() for name in names)
 
 
-def search_result(platform, song_id, name, artist, album, duration, album_id="", media_id=""):
+def search_result(platform, song_id, name, artist, album, duration, album_id="", media_id="", cover=None):
     title = search_text(name, None)
     if isinstance(artist, tuple):
         names = artist
@@ -852,11 +843,14 @@ def search_result(platform, song_id, name, artist, album, duration, album_id="",
         artist = search_text(artist, None)
         separator = {"kugou": "、", "kuwo": "&"}.get(platform)
         names = split_artist_credit(artist, separator) if separator else (artist,)
-    return {"id": str(song_id or ""), "platform": platform,
+    result = {"id": str(song_id or ""), "platform": platform,
             "name": title[:384], "artist": artist[:384], "credits": (title, names), "album": search_text(album),
             "duration": round(duration) if math.isfinite(duration) and 0 < duration < 2**31 else 0,
             "album_id": str(album_id or "")[:64], "media_id": str(media_id or "")[:64],
             "sub_audio_id": "", "supported": True}
+    if image := artwork_url(platform, cover):
+        result["cover"] = image
+    return result
 
 
 def duration_text(value):
@@ -896,7 +890,7 @@ def bilibili_search(config, query):
     for row in metadata_object(result.get("data")).get("result") or []:
         if isinstance(row, dict) and row.get("type", "video") == "video":
             yield search_result("bilibili", row.get("bvid"), row.get("title"), row.get("author"), "",
-                                duration_text(row.get("duration")))
+                                duration_text(row.get("duration")), cover=row.get("pic"))
 
 
 def object_path(value, *keys):
@@ -979,7 +973,8 @@ def search_tracks(config, platform, query):
             album = metadata_object(row.get("album") or row.get("al"))
             out.append(search_result(platform, row.get("id"), row.get("name"),
                                      artist_names(row.get("artists") or row.get("ar")), album.get("name"),
-                                     number(row.get("duration") or row.get("dt")), album.get("id")))
+                                     number(row.get("duration") or row.get("dt")), album.get("id"),
+                                     cover=album.get("picUrl")))
     elif platform == "qq":
         result = get("https://c.y.qq.com/soso/fcgi-bin/client_search_cp",
                      format="json", n=SEARCH_LIMIT, p=1, w=query, cr=1, g_tk=5381)
@@ -1012,8 +1007,10 @@ def search_tracks(config, platform, query):
             raise RelayError("当前中转密钥没有可用的 Spotify 账号，请在中转服务配置可用账号。")
         result = get("https://api.spotify.com/v1/search", q=query, type="track", limit=10)
         for row in metadata_object(result.get("tracks")).get("items") or []:
+            album = metadata_object(row.get("album"))
+            cover = metadata_object(first(album.get("images"))).get("url")
             out.append(search_result(platform, row.get("id"), row.get("name"), artist_names(row.get("artists")),
-                                     metadata_object(row.get("album")).get("name"), number(row.get("duration_ms"))))
+                                     album.get("name"), number(row.get("duration_ms")), cover=cover))
     elif platform == "bilibili":
         out.extend(bilibili_search(config, query))
     elif platform == "youtube":
@@ -1159,6 +1156,8 @@ def track_lyrics(config, track):
 def lookup_artwork(config, track):
     platform, song_id = track["platform"], track["id"]
     album_id = track["album_id"]
+    if cover := track.get("cover"):
+        return cover
 
     def get(url, query=None):
         return api(config, platform, url + ("?" + urlencode(query) if query else ""))
@@ -1208,6 +1207,42 @@ def lookup_artwork(config, track):
     return artwork_url(platform, value)
 
 
+def download_artwork(config, platform, url):
+    def read_image(response):
+        with response:
+            if not response.headers.get_content_type().startswith("image/"):
+                return None
+            data = response.read(3 * 1024 * 1024 + 1)
+            return data if 0 < len(data) <= 3 * 1024 * 1024 else None
+
+    target = artwork_url(platform, url)
+    if not target:
+        return None
+    headers = {"User-Agent": UA, "Referer": REFERERS[platform], "Accept": "image/*"}
+    opener = build_opener(ProxyHandler({}), NoRedirects(), HTTPSHandler(context=relay_tls()))
+    try:
+        for _ in range(3):
+            try:
+                image = read_image(opener.open(Request(target, headers=headers), timeout=6))
+                if image:
+                    return image
+                break
+            except HTTPError as error:
+                with error:
+                    location = error.headers.get("Location")
+                    if error.code not in (301, 302, 303, 307, 308) or not location:
+                        break
+                    target = artwork_url(platform, urljoin(target, location))
+                    if not target:
+                        break
+    except (OSError, ValueError):
+        pass
+    try:
+        return read_image(open_relay(config, relay_route(platform, url), headers=headers, timeout=8))
+    except (RelayError, OSError):
+        return None
+
+
 def track_from_record(track):
     if not isinstance(track, dict):
         return None
@@ -1227,6 +1262,11 @@ def track_from_record(track):
     row["artists"] = [name for name in names if name]
     row.update({"id": song_id, "platform": platform, "duration": duration if isinstance(duration, int) else 0,
                 "supported": platform in RESOLVERS})
+    if platform in ARTWORK_HOSTS:
+        for field in ("cover", "coverUrl", "picUrl", "artwork", "albumArtUrl", "albumPicUrl"):
+            if cover := artwork_url(platform, track.get(field)):
+                row["cover"] = cover
+                break
     return row
 
 
@@ -1317,7 +1357,28 @@ class StreamHandler(BaseHTTPRequestHandler):
 
 
 class Plugin:
-    def __init__(self):
+    def __init__(self, settings_dir=None):
+        self.desktop_autostart = None
+        self.desktop_task = None
+        self.desktop_error = ""
+        self.desktop_progress = None
+        if settings_dir is None:
+            import decky
+
+            settings_dir = decky.DECKY_PLUGIN_SETTINGS_DIR
+            if sys.platform == "linux" and os.geteuid() != 0 and Path("/usr/bin/python3").is_file():
+                home = Path(getattr(decky, "DECKY_USER_HOME", Path.home()))
+                self.desktop_data = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
+                if not self.desktop_data.is_absolute():
+                    self.desktop_data = home / ".local/share"
+                config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+                if not config.is_absolute():
+                    config = home / ".config"
+                self.desktop_autostart = config / "autostart/io.github.miaoluoyuanlina.NeriPlayerDecky-decky.desktop"
+        directory = Path(settings_dir)
+        self.connection_file = directory / "connection.json"
+        self.draft_file = directory / "connection-draft.json"
+        self.lan_file = directory / "lan-connection.json"
         self.config = None
         self.manual_config = None
         self.draft = None
@@ -1334,10 +1395,10 @@ class Plugin:
         self.generation = 0
 
     async def _main(self):
-        self.draft = read_settings(draft=True)
-        self.lan = read_lan_settings()
+        self.draft = read_settings(self.draft_file)
+        self.lan = read_lan_settings(self.lan_file)
         try:
-            saved = read_settings()
+            saved = read_settings(self.connection_file)
             if saved:
                 self.manual_config = connection(*saved)
         except RelayError:
@@ -1351,6 +1412,9 @@ class Plugin:
             self.config = self.manual_config
 
     async def _unload(self):
+        if self.desktop_task and not self.desktop_task.done():
+            self.desktop_task.cancel()
+            await asyncio.gather(self.desktop_task, return_exceptions=True)
         self.generation += 1
         server, self.streams = self.streams, None
         if server is not None:
@@ -1359,9 +1423,81 @@ class Plugin:
             server.server_close()
 
     async def _uninstall(self):
-        settings_path().unlink(missing_ok=True)
-        settings_path(draft=True).unlink(missing_ok=True)
-        lan_settings_path().unlink(missing_ok=True)
+        if self.desktop_autostart is not None:
+            await self.configure_desktop("uninstall")
+        self.connection_file.unlink(missing_ok=True)
+        self.draft_file.unlink(missing_ok=True)
+        self.lan_file.unlink(missing_ok=True)
+        (self.connection_file.parent / "desktop-appearance.json").unlink(missing_ok=True)
+
+    async def save_desktop_appearance(self, accent, record, platform=""):
+        colors = (accent, record) if platform == "" else (accent, record, platform)
+        if any(not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color) for color in colors):
+            raise RelayError("无效的桌面主题颜色。")
+        path = self.connection_file.parent / "desktop-appearance.json"
+        await asyncio.to_thread(save_json, path, {"accent": accent, "record": record, "platform": platform})
+
+    async def desktop_support_status(self):
+        return {
+            "available": self.desktop_autostart is not None,
+            "enabled": self.desktop_autostart is not None and self.desktop_autostart.is_file(),
+            "busy": self.desktop_task is not None and not self.desktop_task.done(),
+            "error": self.desktop_error,
+            "progress": self.desktop_progress,
+        }
+
+    async def set_desktop_support(self, enabled):
+        if self.desktop_autostart is None or type(enabled) is not bool:
+            raise RelayError("桌面支持仅能由 SteamOS 上的普通用户启用。")
+        if self.desktop_task is None or self.desktop_task.done():
+            self.desktop_error = ""
+            self.desktop_progress = None
+            self.desktop_task = asyncio.create_task(self.configure_desktop("enable" if enabled else "disable"))
+        return await self.desktop_support_status()
+
+    async def read_desktop_progress(self, process):
+        async for line in process.stdout:
+            try:
+                item = json.loads(line)
+                if (isinstance(item, dict) and isinstance(item.get("label"), str)
+                        and all(type(item.get(key)) is int and item[key] >= 0 for key in ("received", "total"))):
+                    self.desktop_progress = item
+            except (ValueError, UnicodeError):
+                continue
+        return await process.wait()
+
+    async def configure_desktop(self, action):
+        installer = Path(__file__).resolve().parent / "desktop/install.py"
+        enabled = action == "enable"
+        env = os.environ.copy()
+        # Decky can be bundled with private Python and shared libraries. Use the host interpreter's environment.
+        for key in ("PYTHONHOME", "PYTHONPATH", "LD_LIBRARY_PATH"):
+            env.pop(key, None)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "/usr/bin/python3", str(installer), action,
+                str(self.desktop_data), str(self.desktop_autostart), str(self.connection_file.parent),
+                stdout=asyncio.subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True, env=env,
+            )
+            try:
+                result = await asyncio.wait_for(self.read_desktop_progress(process), timeout=1200 if enabled else 15)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                await process.wait()
+                raise
+            if result != 0:
+                stage = self.desktop_progress["label"].removeprefix("正在") if self.desktop_progress else "安装桌面组件"
+                self.desktop_error = (f"{stage}失败。请检查网络和用户目录空间，然后重试。" if enabled
+                                      else "无法清理桌面启动项，请重试。")
+        except asyncio.TimeoutError:
+            self.desktop_error = "桌面支持设置超时，请重试。"
+        except OSError:
+            self.desktop_error = "无法启动桌面安装程序，请检查系统 Python 和用户目录权限。"
+        finally:
+            self.desktop_progress = None
 
     async def status(self):
         form = self.draft or self.manual_config
@@ -1389,7 +1525,7 @@ class Plugin:
             self.lan_servers = []
             self.lan_error = ""
             try:
-                await asyncio.to_thread(save_json, lan_settings_path(), draft)
+                await asyncio.to_thread(save_json, self.lan_file, draft)
                 self.lan = draft
                 candidates, mismatch = await asyncio.to_thread(discover_lan, key, draft["last"])
                 if not candidates:
@@ -1413,7 +1549,7 @@ class Plugin:
                 selected, (config, playlist) = next((item for item in found if item[1][1] is not None), found[0])
                 # Try the previous device first. Prefer a device with a mapped playlist when that device is empty.
                 next_settings = {**draft, "last": f"{selected}:{LAN_PORT}"}
-                await asyncio.to_thread(save_json, lan_settings_path(), next_settings)
+                await asyncio.to_thread(save_json, self.lan_file, next_settings)
                 self.lan = next_settings
                 self.lan_servers = [f"{ip}:{LAN_PORT}" for ip, _ in found]
                 self.use_connection(config, playlist)
@@ -1446,23 +1582,23 @@ class Plugin:
                         key = ""
                         key_error = "服务器域名、端口或协议已变更，请重新输入密钥。"
             try:
-                await asyncio.to_thread(save_settings, (server, key), True)
+                await asyncio.to_thread(save_settings, self.draft_file, (server, key))
             except OSError:
-                raise RelayError("无法保存连接资料，请检查 Decky 的配置目录权限。") from None
+                raise RelayError("无法保存连接资料，请检查 配置目录权限。") from None
             self.draft = (server, key)
             if key_error:
                 raise RelayError(key_error)
             config = connection(server, key)
             current = await asyncio.to_thread(playlist_from, config)
             try:
-                await asyncio.to_thread(save_settings, config)
+                await asyncio.to_thread(save_settings, self.connection_file, config)
                 if self.lan["active"]:
                     mode = {**self.lan, "active": False}
-                    await asyncio.to_thread(save_json, lan_settings_path(), mode)
+                    await asyncio.to_thread(save_json, self.lan_file, mode)
                     self.lan = mode
-                settings_path(draft=True).unlink(missing_ok=True)
+                self.draft_file.unlink(missing_ok=True)
             except OSError:
-                raise RelayError("已连接服务器，但无法保存配置，请检查 Decky 的配置目录权限。") from None
+                raise RelayError("已连接服务器，但无法保存配置，请检查 配置目录权限。") from None
             self.manual_config = config
             self.draft = None
             self.lan_error = ""
